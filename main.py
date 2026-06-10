@@ -3,6 +3,7 @@ import pickle
 import re
 import sqlite3
 from datetime import datetime
+from urllib.parse import parse_qs, urlparse
 
 import streamlit as st
 
@@ -15,9 +16,15 @@ except ImportError:
     stopwords = None
     word_tokenize = None
 
+try:
+    from googleapiclient.discovery import build
+except ImportError:
+    build = None
+
 
 DB_PATH = "app.db"
 MODEL_PATH = "trained_models.pkl"
+YOUTUBE_API_KEY = "AIzaSyB1yhn7k_RrV_KkPGL-NnYZcSTsl5YX9so"
 MODEL_OPTIONS = {
     "Logistic Regression": "logistic_regression",
     "Support Vector Machine": "svm",
@@ -314,6 +321,85 @@ def predict_sentiment(text, model_name="logistic_regression"):
 
 
 # =========================
+# YouTube
+# =========================
+
+def extract_video_id(video_input):
+    value = str(video_input).strip()
+    if not value:
+        return None
+
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", value):
+        return value
+
+    parsed = urlparse(value)
+    if parsed.hostname in {"youtu.be"}:
+        candidate = parsed.path.strip("/")
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", candidate):
+            return candidate
+
+    if parsed.hostname in {"www.youtube.com", "youtube.com", "m.youtube.com"}:
+        if parsed.path == "/watch":
+            video_id = parse_qs(parsed.query).get("v", [None])[0]
+            if video_id and re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+                return video_id
+        if parsed.path.startswith("/shorts/") or parsed.path.startswith("/embed/"):
+            candidate = parsed.path.strip("/").split("/")[-1]
+            if re.fullmatch(r"[A-Za-z0-9_-]{11}", candidate):
+                return candidate
+
+    return None
+
+
+def build_youtube_client():
+    if build is None:
+        raise RuntimeError("google-api-python-client is not installed.")
+    return build("youtube", "v3", developerKey=YOUTUBE_API_KEY)
+
+
+@st.cache_data(show_spinner=False, ttl=600)
+def fetch_video_comments(video_id, max_results):
+    youtube = build_youtube_client()
+    comments = []
+    next_page_token = None
+
+    while len(comments) < max_results:
+        request_size = min(100, max_results - len(comments))
+        response = youtube.commentThreads().list(
+            part="snippet",
+            videoId=video_id,
+            maxResults=request_size,
+            order="relevance",
+            textFormat="plainText",
+            pageToken=next_page_token
+        ).execute()
+
+        items = response.get("items", [])
+        for item in items:
+            snippet = item["snippet"]["topLevelComment"]["snippet"]
+            comments.append({
+                "author": snippet.get("authorDisplayName", "-"),
+                "text": snippet.get("textDisplay", ""),
+                "likes": snippet.get("likeCount", 0),
+                "published_at": snippet.get("publishedAt", ""),
+            })
+
+        next_page_token = response.get("nextPageToken")
+        if not next_page_token or not items:
+            break
+
+    return comments
+
+
+def summarize_sentiments(rows):
+    counts = {}
+    for row in rows:
+        label = row["Sentiment"]
+        counts[label] = counts.get(label, 0) + 1
+    return counts
+
+
+# =========================
 # Session
 # =========================
 
@@ -325,6 +411,7 @@ def init_session():
         "email": None,
         "auth_page": "login",
         "last_prediction": None,
+        "last_scan_result": None,
     }
 
     for key, value in defaults.items():
@@ -339,6 +426,7 @@ def logout():
     st.session_state.email = None
     st.session_state.auth_page = "login"
     st.session_state.last_prediction = None
+    st.session_state.last_scan_result = None
     st.rerun()
 
 
@@ -773,6 +861,17 @@ def render_history_table(rows):
     })
 
 
+def render_scan_table(rows):
+    st.dataframe(rows, use_container_width=True, hide_index=True, column_config={
+        "Author": st.column_config.TextColumn("Author", width="medium"),
+        "Comment": st.column_config.TextColumn("Comment", width="large"),
+        "Cleaned Text": st.column_config.TextColumn("Cleaned Text", width="large"),
+        "Sentiment": st.column_config.TextColumn("Sentiment", width="small"),
+        "Likes": st.column_config.NumberColumn("Likes", width="small"),
+        "Published At": st.column_config.TextColumn("Published At", width="medium"),
+    })
+
+
 # =========================
 # Auth Pages
 # =========================
@@ -992,12 +1091,118 @@ def history_page():
     render_history_table(rows)
 
 
+def youtube_scan_page():
+    section_intro(
+        "Scan YouTube video comments",
+        "Paste one YouTube video URL or video ID, choose a model, and scan the top-level comments from that single video."
+    )
+
+    model_state = load_model_bundle()
+    if not model_state["available"]:
+        st.error(model_state["error"])
+        st.info("Place your trained pickle file in the project root as 'trained_models.pkl' to enable comment scanning.")
+        return
+
+    if build is None:
+        st.error("Package 'google-api-python-client' is not installed, so YouTube comment scanning is not available yet.")
+        return
+
+    left_col, right_col = st.columns([1.05, 0.95], gap="large")
+
+    with left_col:
+        with st.form("youtube_scan_form"):
+            video_input = st.text_input(
+                "YouTube video URL or ID",
+                placeholder="https://www.youtube.com/watch?v=VIDEO_ID"
+            )
+            model_label = st.selectbox("Model for scanning", list(MODEL_OPTIONS.keys()), index=0, key="scan_model")
+            max_comments = st.slider("Number of comments", min_value=10, max_value=100, value=30, step=10)
+            scan_submitted = st.form_submit_button("Scan video comments")
+
+        if scan_submitted:
+            video_id = extract_video_id(video_input)
+            if not video_id:
+                st.error("Please enter a valid YouTube video URL or an 11-character video ID.")
+            else:
+                try:
+                    with st.spinner("Fetching YouTube comments and running sentiment analysis..."):
+                        comments = fetch_video_comments(video_id, max_comments)
+
+                        if not comments:
+                            st.warning("No top-level comments were found for this video.")
+                        else:
+                            scanned_rows = []
+                            for comment in comments:
+                                try:
+                                    result = predict_sentiment(comment["text"], MODEL_OPTIONS[model_label])
+                                    scanned_rows.append({
+                                        "Author": comment["author"],
+                                        "Comment": comment["text"],
+                                        "Cleaned Text": result["cleaned_text"],
+                                        "Sentiment": result["prediction"],
+                                        "Likes": comment["likes"],
+                                        "Published At": comment["published_at"],
+                                    })
+                                except ValueError:
+                                    continue
+
+                            st.session_state.last_scan_result = {
+                                "video_id": video_id,
+                                "model_label": model_label,
+                                "rows": scanned_rows,
+                            }
+
+                            if not scanned_rows:
+                                st.warning("Comments were fetched, but none could be processed by the current preprocessing pipeline.")
+                            else:
+                                st.success(f"Scanned {len(scanned_rows)} comments from video `{video_id}`.")
+                except Exception as exc:
+                    st.error(f"Failed to scan YouTube comments: {exc}")
+
+    with right_col:
+        scan_result = st.session_state.get("last_scan_result")
+        if scan_result:
+            sentiment_counts = summarize_sentiments(scan_result["rows"])
+            metric_cols = st.columns(3, gap="medium")
+            with metric_cols[0]:
+                metric_card("Scanned Comments", len(scan_result["rows"]), f"Video ID: {scan_result['video_id']}")
+            with metric_cols[1]:
+                top_sentiment = max(sentiment_counts, key=sentiment_counts.get) if sentiment_counts else "-"
+                metric_card("Dominant Sentiment", top_sentiment, f"Model: {scan_result['model_label']}")
+            with metric_cols[2]:
+                metric_card("Unique Labels", len(sentiment_counts), "Distinct sentiment labels found in this scan")
+        else:
+            empty_page(
+                "No scan yet",
+                "Run a YouTube scan to see the comment summary and sentiment breakdown for one video."
+            )
+
+    scan_result = st.session_state.get("last_scan_result")
+    if scan_result and scan_result["rows"]:
+        sentiment_counts = summarize_sentiments(scan_result["rows"])
+        metric_cols = st.columns(4, gap="large")
+        positive_total = sentiment_counts.get("positive", 0) + sentiment_counts.get("Positive", 0)
+        negative_total = sentiment_counts.get("negative", 0) + sentiment_counts.get("Negative", 0)
+        neutral_total = sentiment_counts.get("neutral", 0) + sentiment_counts.get("Neutral", 0)
+        with metric_cols[0]:
+            metric_card("Positive", positive_total, "Comments predicted as positive")
+        with metric_cols[1]:
+            metric_card("Negative", negative_total, "Comments predicted as negative")
+        with metric_cols[2]:
+            metric_card("Neutral", neutral_total, "Comments predicted as neutral")
+        with metric_cols[3]:
+            metric_card("Other Labels", len(scan_result["rows"]) - positive_total - negative_total - neutral_total, "Any labels outside positive, negative, neutral")
+
+        st.markdown("### Scan results")
+        render_scan_table(scan_result["rows"])
+
+
 def dashboard_page():
     st.sidebar.title("🚀 Sentiment AI")
 
     selected = st.sidebar.radio(
         "Dashboard",
-        ["Predict", "History"]
+        ["Predict", "YouTube Scan", "History"]
     )
 
     st.sidebar.divider()
@@ -1015,6 +1220,8 @@ def dashboard_page():
 
     if selected == "Predict":
         predict_page()
+    elif selected == "YouTube Scan":
+        youtube_scan_page()
     else:
         history_page()
 
