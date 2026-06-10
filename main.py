@@ -1,15 +1,41 @@
-import streamlit as st
-import sqlite3
 import hashlib
+import pickle
+import re
+import sqlite3
 from datetime import datetime
+
+import streamlit as st
+
+try:
+    import nltk
+    from nltk.corpus import stopwords
+    from nltk.tokenize import word_tokenize
+except ImportError:
+    nltk = None
+    stopwords = None
+    word_tokenize = None
+
+
+DB_PATH = "app.db"
+MODEL_PATH = "trained_models.pkl"
+MODEL_OPTIONS = {
+    "Logistic Regression": "logistic_regression",
+    "Support Vector Machine": "svm",
+    "Naive Bayes": "naive_bayes",
+    "XGBoost": "xgboost",
+}
 
 
 # =========================
 # Database
 # =========================
 
+def get_connection():
+    return sqlite3.connect(DB_PATH)
+
+
 def init_db():
-    conn = sqlite3.connect("app.db")
+    conn = get_connection()
     cursor = conn.cursor()
 
     cursor.execute("""
@@ -22,6 +48,19 @@ def init_db():
         )
     """)
 
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS predictions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            original_text TEXT NOT NULL,
+            cleaned_text TEXT NOT NULL,
+            model_name TEXT NOT NULL,
+            sentiment TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id)
+        )
+    """)
+
     conn.commit()
     conn.close()
 
@@ -31,7 +70,7 @@ def hash_password(password):
 
 
 def register_user(username, email, password):
-    conn = sqlite3.connect("app.db")
+    conn = get_connection()
     cursor = conn.cursor()
 
     try:
@@ -53,7 +92,7 @@ def register_user(username, email, password):
 
 
 def login_user(username, password):
-    conn = sqlite3.connect("app.db")
+    conn = get_connection()
     cursor = conn.cursor()
 
     cursor.execute("""
@@ -70,6 +109,210 @@ def login_user(username, password):
     return user
 
 
+def save_prediction(user_id, original_text, cleaned_text, model_name, sentiment):
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO predictions (
+            user_id, original_text, cleaned_text, model_name, sentiment, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
+    """, (
+        user_id,
+        original_text,
+        cleaned_text,
+        model_name,
+        sentiment,
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ))
+    conn.commit()
+    conn.close()
+
+
+def fetch_prediction_history(user_id, limit=50):
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT original_text, cleaned_text, model_name, sentiment, created_at
+        FROM predictions
+        WHERE user_id = ?
+        ORDER BY datetime(created_at) DESC, id DESC
+        LIMIT ?
+    """, (user_id, limit))
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
+
+def fetch_prediction_stats(user_id):
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute("SELECT COUNT(*) FROM predictions WHERE user_id = ?", (user_id,))
+    total_predictions = cursor.fetchone()[0]
+
+    cursor.execute("""
+        SELECT sentiment, COUNT(*)
+        FROM predictions
+        WHERE user_id = ?
+        GROUP BY sentiment
+    """, (user_id,))
+    sentiment_counts = dict(cursor.fetchall())
+
+    cursor.execute("""
+        SELECT model_name, COUNT(*)
+        FROM predictions
+        WHERE user_id = ?
+        GROUP BY model_name
+        ORDER BY COUNT(*) DESC, model_name ASC
+        LIMIT 1
+    """, (user_id,))
+    top_model_row = cursor.fetchone()
+    conn.close()
+
+    return {
+        "total_predictions": total_predictions,
+        "sentiment_counts": sentiment_counts,
+        "top_model": top_model_row[0] if top_model_row else "-",
+    }
+
+
+# =========================
+# NLP / Models
+# =========================
+
+def has_nltk_resource(path):
+    if nltk is None:
+        return False
+    try:
+        nltk.data.find(path)
+        return True
+    except LookupError:
+        return False
+
+
+def get_stopword_set():
+    if stopwords is None or not has_nltk_resource("corpora/stopwords"):
+        return set()
+    try:
+        return set(stopwords.words("indonesian"))
+    except LookupError:
+        return set()
+
+
+STOPWORD_SET = get_stopword_set()
+
+
+def basic_tokenize(text):
+    return re.findall(r"[a-z]+", text)
+
+
+def tokenize_text(text):
+    if word_tokenize is not None and has_nltk_resource("tokenizers/punkt"):
+        try:
+            return word_tokenize(text)
+        except LookupError:
+            pass
+    return basic_tokenize(text)
+
+
+@st.cache_resource(show_spinner=False)
+def load_model_bundle():
+    try:
+        with open(MODEL_PATH, "rb") as file:
+            loaded_models = pickle.load(file)
+    except FileNotFoundError:
+        return {
+            "available": False,
+            "error": f"Model file '{MODEL_PATH}' was not found.",
+            "bundle": None,
+        }
+    except Exception as exc:
+        return {
+            "available": False,
+            "error": f"Failed to load model file: {exc}",
+            "bundle": None,
+        }
+
+    bundle = loaded_models if isinstance(loaded_models, dict) else {}
+    return {
+        "available": True,
+        "error": None,
+        "bundle": bundle,
+    }
+
+
+def get_mapping():
+    model_bundle = load_model_bundle()
+    if not model_bundle["available"]:
+        return {}
+
+    mapping = model_bundle["bundle"].get("mapping", {})
+    return mapping if isinstance(mapping, dict) else {}
+
+
+def preprocess(text):
+    mapping = get_mapping()
+    text = str(text).lower()
+    text = re.sub(r"http\S+|www\S+|https\S+", "", text, flags=re.MULTILINE)
+    text = re.sub(r"\S*@\S*\s?", "", text)
+    text = re.sub(r"@\w+", "", text)
+    text = re.sub(r"[^a-z\s]", " ", text)
+    words = tokenize_text(text)
+    filtered_words = [w for w in words if w not in STOPWORD_SET]
+    mapped_words = [mapping[w] if w in mapping else w for w in filtered_words]
+    final_clean_words = [w for w in mapped_words if w.isalpha()]
+    return " ".join(final_clean_words)
+
+
+def resolve_model(bundle, model_name):
+    if model_name == "naive_bayes":
+        return bundle.get("naive_bayes_model")
+    if model_name == "svm":
+        return bundle.get("svm_model")
+    if model_name == "xgboost":
+        return bundle.get("xgb_model")
+    if model_name == "logistic_regression":
+        return bundle.get("logistic_model")
+    return None
+
+
+def predict_sentiment(text, model_name="logistic_regression"):
+    model_bundle = load_model_bundle()
+    if not model_bundle["available"]:
+        raise RuntimeError(model_bundle["error"])
+
+    bundle = model_bundle["bundle"]
+    tfidf_vectorizer = bundle.get("tfidf_vectorizer")
+    label_encoder = bundle.get("label_encoder")
+    model = resolve_model(bundle, model_name)
+
+    if tfidf_vectorizer is None:
+        raise RuntimeError("Missing 'tfidf_vectorizer' in the model bundle.")
+    if model is None:
+        raise RuntimeError(f"Model '{model_name}' is not available in the model bundle.")
+
+    cleaned_text = preprocess(text)
+    if not cleaned_text.strip():
+        raise ValueError("The text is empty after preprocessing. Please enter a richer comment.")
+
+    vectorized_text = tfidf_vectorizer.transform([cleaned_text])
+
+    raw_prediction = model.predict(vectorized_text)[0]
+    if label_encoder is not None:
+        try:
+            prediction = label_encoder.inverse_transform([raw_prediction])[0]
+        except Exception:
+            prediction = raw_prediction
+    else:
+        prediction = raw_prediction
+
+    return {
+        "prediction": str(prediction),
+        "cleaned_text": cleaned_text,
+    }
+
+
 # =========================
 # Session
 # =========================
@@ -81,6 +324,7 @@ def init_session():
         "username": None,
         "email": None,
         "auth_page": "login",
+        "last_prediction": None,
     }
 
     for key, value in defaults.items():
@@ -94,6 +338,7 @@ def logout():
     st.session_state.username = None
     st.session_state.email = None
     st.session_state.auth_page = "login"
+    st.session_state.last_prediction = None
     st.rerun()
 
 
@@ -128,8 +373,10 @@ def load_css():
 
     .block-container {
         max-width: 1180px;
-        padding-top: 3rem;
-        padding-bottom: 3rem;
+        padding-top: 3.5rem;
+        padding-bottom: 3.5rem;
+        padding-left: 2rem;
+        padding-right: 2rem;
     }
 
     h1, h2, h3, h4, h5, h6, p, span, label {
@@ -212,45 +459,67 @@ def load_css():
         margin-bottom: 10px;
     }
 
-    /* Remove form border */
     div[data-testid="stForm"] {
         border: none !important;
         padding: 0 !important;
         background: transparent !important;
     }
 
-    /* Input label */
-    div[data-testid="stTextInput"] label {
+    div[data-testid="stTextInput"] label,
+    div[data-testid="stTextArea"] label,
+    div[data-testid="stSelectbox"] label {
         color: #e5e7eb !important;
         font-weight: 700 !important;
     }
 
-    /* Real input wrapper */
-    div[data-baseweb="input"] {
+    div[data-baseweb="input"],
+    div[data-baseweb="select"] > div,
+    div[data-testid="stTextArea"] textarea {
         background: #020b20 !important;
         border: 1px solid #334155 !important;
         border-radius: 18px !important;
         box-shadow: none !important;
-        min-height: 54px !important;
     }
 
-    /* Inner wrapper */
+    div[data-testid="stTextArea"] {
+        margin-bottom: 1.5rem !important;
+    }
+
+    div[data-testid="stSelectbox"] {
+        margin-top: 0.5rem !important;
+        margin-bottom: 2rem !important;
+    }
+
     div[data-baseweb="input"] > div {
         background: transparent !important;
         border: none !important;
         box-shadow: none !important;
     }
 
-    /* Text input */
-    div[data-baseweb="input"] input {
+    div[data-baseweb="input"] input,
+    div[data-testid="stTextArea"] textarea {
         background: transparent !important;
-        color: #f8fafc !important;
+        color: #111827 !important;
         border: none !important;
         box-shadow: none !important;
-        padding-left: 10px !important;
     }
 
-    /* Password toggle button */
+    div[data-testid="stTextArea"] textarea {
+        background: #f8fafc !important;
+        padding: 18px 20px !important;
+        line-height: 1.7 !important;
+        caret-color: #111827 !important;
+    }
+
+    div[data-testid="stTextArea"] textarea::placeholder {
+        color: #6b7280 !important;
+    }
+
+    div[data-baseweb="select"] span,
+    div[data-baseweb="select"] div {
+        color: #f8fafc !important;
+    }
+
     div[data-baseweb="input"] button {
         background: transparent !important;
         color: #94a3b8 !important;
@@ -258,19 +527,14 @@ def load_css():
         box-shadow: none !important;
     }
 
-    div[data-baseweb="input"] button:hover {
-        background: transparent !important;
-        color: #cbd5e1 !important;
-    }
-
-    /* Focus state */
-    div[data-baseweb="input"]:focus-within {
+    div[data-baseweb="input"]:focus-within,
+    div[data-testid="stTextArea"] textarea:focus {
         border: 1px solid #6366f1 !important;
         box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.45) !important;
     }
 
-    /* Buttons */
-    div[data-testid="stButton"] > button {
+    div[data-testid="stButton"] > button,
+    div[data-testid="stFormSubmitButton"] > button {
         background: linear-gradient(90deg, #315efb, #7c3aed) !important;
         color: white !important;
         border: none !important;
@@ -281,40 +545,135 @@ def load_css():
         width: auto !important;
     }
 
-    div[data-testid="stButton"] > button:hover {
+    div[data-testid="stFormSubmitButton"] {
+        margin-top: 0.5rem !important;
+    }
+
+    div[data-testid="stButton"] > button:hover,
+    div[data-testid="stFormSubmitButton"] > button:hover {
         background: linear-gradient(90deg, #264bdb, #6d28d9) !important;
         color: white !important;
         border: none !important;
     }
 
-    div[data-testid="stButton"] > button:focus {
-        outline: none !important;
-        box-shadow: none !important;
-        border: none !important;
-    }
-
-    .empty-card {
+    .empty-card,
+    .panel-card,
+    .metric-card,
+    .prediction-card {
         background: rgba(7, 18, 45, 0.78);
         border: 1px solid rgba(148, 163, 184, 0.14);
         border-radius: 28px;
-        padding: 40px;
-        min-height: 380px;
         box-shadow: 0 24px 70px rgba(0, 0, 0, 0.30);
     }
 
-    .empty-title {
-        font-size: 40px;
+    .empty-card,
+    .panel-card,
+    .prediction-card {
+        padding: 32px;
+        margin-bottom: 1rem;
+    }
+
+    .metric-card {
+        padding: 24px;
+        min-height: 148px;
+        margin-bottom: 1rem;
+    }
+
+    .empty-title,
+    .section-title {
+        font-size: 34px;
         font-weight: 900;
         margin-bottom: 10px;
         color: #f8fafc;
     }
 
-    .empty-subtitle {
-        font-size: 17px;
+    .empty-subtitle,
+    .section-subtitle {
+        font-size: 16px;
         color: #94a3b8;
+        line-height: 1.7;
+    }
+
+    .metric-label {
+        font-size: 13px;
+        letter-spacing: 1.2px;
+        text-transform: uppercase;
+        color: #94a3b8;
+        margin-bottom: 8px;
+    }
+
+    .metric-value {
+        font-size: 34px;
+        font-weight: 900;
+        color: #f8fafc;
+        margin-bottom: 6px;
+    }
+
+    .metric-note {
+        color: #cbd5e1;
+        font-size: 14px;
+    }
+
+    .sentiment-pill {
+        display: inline-block;
+        width: fit-content;
+        padding: 8px 14px;
+        border-radius: 999px;
+        font-size: 14px;
+        font-weight: 800;
+        margin-bottom: 18px;
+        border: 1px solid transparent;
+    }
+
+    .sentiment-positive {
+        background: rgba(34, 197, 94, 0.12);
+        color: #4ade80;
+        border-color: rgba(74, 222, 128, 0.28);
+    }
+
+    .sentiment-negative {
+        background: rgba(248, 113, 113, 0.12);
+        color: #fca5a5;
+        border-color: rgba(252, 165, 165, 0.28);
+    }
+
+    .sentiment-neutral {
+        background: rgba(250, 204, 21, 0.12);
+        color: #fde047;
+        border-color: rgba(253, 224, 71, 0.28);
+    }
+
+    .result-text {
+        font-size: 18px;
+        color: #e2e8f0;
+        line-height: 1.8;
+        margin-bottom: 14px;
+    }
+
+    .code-chip {
+        background: rgba(15, 23, 42, 0.88);
+        border: 1px solid rgba(148, 163, 184, 0.14);
+        border-radius: 18px;
+        padding: 14px 16px;
+        color: #cbd5e1;
+        font-family: "SFMono-Regular", Consolas, monospace;
+        font-size: 14px;
+        line-height: 1.7;
+        overflow-wrap: anywhere;
+    }
+
+    div[data-testid="stDataFrame"] {
+        border: 1px solid rgba(148, 163, 184, 0.14);
+        border-radius: 24px;
+        overflow: hidden;
     }
 
     @media (max-width: 768px) {
+        .block-container {
+            padding-left: 1rem;
+            padding-right: 1rem;
+        }
+
         .hero-box {
             min-height: auto;
             padding: 28px;
@@ -326,6 +685,11 @@ def load_css():
 
         .form-title {
             font-size: 38px;
+        }
+
+        .section-title,
+        .empty-title {
+            font-size: 28px;
         }
     }
     </style>
@@ -353,6 +717,60 @@ def empty_page(title, subtitle):
             <div class="empty-subtitle">{subtitle}</div>
         </div>
     """, unsafe_allow_html=True)
+
+
+def section_intro(title, subtitle):
+    st.markdown(f"""
+        <div class="panel-card">
+            <div class="section-title">{title}</div>
+            <div class="section-subtitle">{subtitle}</div>
+        </div>
+    """, unsafe_allow_html=True)
+
+
+def metric_card(label, value, note):
+    st.markdown(f"""
+        <div class="metric-card">
+            <div class="metric-label">{label}</div>
+            <div class="metric-value">{value}</div>
+            <div class="metric-note">{note}</div>
+        </div>
+    """, unsafe_allow_html=True)
+
+
+def sentiment_css_class(sentiment):
+    value = str(sentiment).strip().lower()
+    if "pos" in value:
+        return "sentiment-positive"
+    if "neg" in value:
+        return "sentiment-negative"
+    return "sentiment-neutral"
+
+
+def render_prediction_result(result):
+    sentiment = result["prediction"]
+    css_class = sentiment_css_class(sentiment)
+    st.markdown(f"""
+        <div class="prediction-card">
+            <div class="sentiment-pill {css_class}">{sentiment}</div>
+            <div class="section-title" style="font-size: 28px; margin-bottom: 12px;">Latest prediction</div>
+            <div class="result-text"><strong>Model:</strong> {result["model_label"]}</div>
+            <div class="result-text"><strong>Original comment:</strong> {result["original_text"]}</div>
+            <div class="result-text"><strong>Cleaned text:</strong></div>
+            <div class="code-chip">{result["cleaned_text"]}</div>
+        </div>
+    """, unsafe_allow_html=True)
+
+
+def render_history_table(rows):
+    headers = ["Original Text", "Cleaned Text", "Model", "Sentiment", "Created At"]
+    st.dataframe(rows, use_container_width=True, hide_index=True, column_config={
+        headers[0]: st.column_config.TextColumn(headers[0], width="large"),
+        headers[1]: st.column_config.TextColumn(headers[1], width="large"),
+        headers[2]: st.column_config.TextColumn(headers[2], width="medium"),
+        headers[3]: st.column_config.TextColumn(headers[3], width="small"),
+        headers[4]: st.column_config.TextColumn(headers[4], width="medium"),
+    })
 
 
 # =========================
@@ -451,17 +869,127 @@ def register_page():
 # =========================
 
 def predict_page():
-    empty_page(
-        title="Predict",
-        subtitle="Empty content. Add your YouTube comment sentiment prediction form here later."
+    section_intro(
+        "Sentiment prediction workspace",
+        "Paste a YouTube comment, choose one of your trained models, and the app will preprocess the text before running inference."
     )
+
+    stats = fetch_prediction_stats(st.session_state.user_id)
+    metric_cols = st.columns(3, gap="large")
+    with metric_cols[0]:
+        metric_card("Total Predictions", stats["total_predictions"], "All predictions saved to your personal history")
+    with metric_cols[1]:
+        metric_card("Favorite Model", stats["top_model"], "The most-used model in your saved predictions")
+    with metric_cols[2]:
+        positive_total = stats["sentiment_counts"].get("positive", 0) + stats["sentiment_counts"].get("Positive", 0)
+        metric_card("Positive Results", positive_total, "Helpful for spotting strong audience reactions")
+
+    model_state = load_model_bundle()
+    if not model_state["available"]:
+        st.error(model_state["error"])
+        st.info("Place your trained pickle file in the project root as 'trained_models.pkl' to enable inference.")
+        return
+
+    left_col, right_col = st.columns([1.1, 0.9], gap="large")
+
+    with left_col:
+        with st.form("prediction_form"):
+            comment_text = st.text_area(
+                "YouTube comment",
+                placeholder="Paste a comment here, for example: videonya bagus banget dan sangat membantu",
+                height=220
+            )
+            model_label = st.selectbox("Model", list(MODEL_OPTIONS.keys()), index=0)
+            submitted = st.form_submit_button("Run sentiment analysis")
+
+        if submitted:
+            if not comment_text.strip():
+                st.warning("Please enter a comment before running prediction.")
+            else:
+                try:
+                    result = predict_sentiment(comment_text, MODEL_OPTIONS[model_label])
+                    saved_result = {
+                        "original_text": comment_text.strip(),
+                        "cleaned_text": result["cleaned_text"],
+                        "prediction": result["prediction"],
+                        "model_label": model_label,
+                    }
+                    st.session_state.last_prediction = saved_result
+                    save_prediction(
+                        st.session_state.user_id,
+                        saved_result["original_text"],
+                        saved_result["cleaned_text"],
+                        model_label,
+                        saved_result["prediction"]
+                    )
+                    st.success("Prediction completed and saved to history.")
+                except Exception as exc:
+                    st.error(f"Prediction failed: {exc}")
+
+    with right_col:
+        if st.session_state.last_prediction:
+            render_prediction_result(st.session_state.last_prediction)
+        else:
+            empty_page(
+                "No prediction yet",
+                "Run your first sentiment analysis to see the cleaned text and detected label here."
+            )
+
+    recent_history = fetch_prediction_history(st.session_state.user_id, limit=5)
+    if recent_history:
+        st.markdown("### Recent predictions")
+        recent_rows = [
+            {
+                "Original Text": row[0],
+                "Cleaned Text": row[1],
+                "Model": row[2],
+                "Sentiment": row[3],
+                "Created At": row[4],
+            }
+            for row in recent_history
+        ]
+        render_history_table(recent_rows)
 
 
 def history_page():
-    empty_page(
-        title="History",
-        subtitle="Empty content. Add your prediction history table here later."
+    section_intro(
+        "Prediction history",
+        "Every result you generate is stored here per account, so you can compare comments, models, and sentiment trends."
     )
+
+    stats = fetch_prediction_stats(st.session_state.user_id)
+    counts = stats["sentiment_counts"]
+
+    metric_cols = st.columns(4, gap="large")
+    with metric_cols[0]:
+        metric_card("Saved Results", stats["total_predictions"], "Stored only for your current account")
+    with metric_cols[1]:
+        metric_card("Positive", counts.get("positive", 0) + counts.get("Positive", 0), "Positive sentiment count")
+    with metric_cols[2]:
+        metric_card("Negative", counts.get("negative", 0) + counts.get("Negative", 0), "Negative sentiment count")
+    with metric_cols[3]:
+        neutral_total = counts.get("neutral", 0) + counts.get("Neutral", 0)
+        metric_card("Neutral", neutral_total, "Neutral sentiment count")
+
+    history = fetch_prediction_history(st.session_state.user_id, limit=200)
+    if not history:
+        empty_page(
+            "History is empty",
+            "Your saved predictions will appear here after you analyze the first YouTube comment."
+        )
+        return
+
+    rows = [
+        {
+            "Original Text": row[0],
+            "Cleaned Text": row[1],
+            "Model": row[2],
+            "Sentiment": row[3],
+            "Created At": row[4],
+        }
+        for row in history
+    ]
+    render_history_table(rows)
 
 
 def dashboard_page():
@@ -474,6 +1002,13 @@ def dashboard_page():
 
     st.sidebar.divider()
     st.sidebar.write(f"Logged in as **{st.session_state.username}**")
+    st.sidebar.caption(f"Email: {st.session_state.email}")
+
+    model_state = load_model_bundle()
+    if model_state["available"]:
+        st.sidebar.success("Model bundle ready")
+    else:
+        st.sidebar.warning("Model bundle missing")
 
     if st.sidebar.button("Logout"):
         logout()
